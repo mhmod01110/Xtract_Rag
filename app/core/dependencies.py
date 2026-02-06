@@ -1,7 +1,5 @@
 """
-Dependency injection container for PetroRAG.
-
-Provides dependency functions for FastAPI's Depends() system.
+FIXED Dependency injection - adds document_repo to ChatController.
 """
 from typing import Optional
 import logging
@@ -31,24 +29,19 @@ logger = logging.getLogger(__name__)
 
 
 class Container:
-    """
-    Dependency injection container.
-    
-    Holds all initialized instances of repositories, controllers, and services.
-    Initialized at application startup via lifespan.
-    """
+    """Dependency injection container with document_repo for ChatController."""
     
     def __init__(self):
         self.settings = get_settings()
         self.base_repo = BaseRepository()
         
-        # Repositories (initialized after DB connection)
+        # Repositories
         self.category_repo: Optional[CategoryRepository] = None
         self.document_repo: Optional[DocumentRepository] = None
         self.chunk_repo: Optional[ChunkRepository] = None
         self.chat_repo: Optional[ChatRepository] = None
         
-        # Controllers (initialized after repos)
+        # Controllers
         self.category_controller: Optional[CategoryController] = None
         self.document_controller: Optional[DocumentController] = None
         self.query_controller: Optional[QueryController] = None
@@ -86,7 +79,7 @@ class Container:
         self.indexer.initialize()
         self.llm.initialize()
         
-        # Initialize controllers with dependencies
+        # Initialize controllers
         self.category_controller = CategoryController(self.category_repo)
         
         self.document_controller = DocumentController(
@@ -96,7 +89,7 @@ class Container:
             indexer=self.indexer,
             pdf_parser=self.pdf_parser,
             chunker=self.chunker,
-            image_embedder=self.image_embedder,  # New dependency
+            image_embedder=self.image_embedder,
             settings=self.settings
         )
         
@@ -106,11 +99,13 @@ class Container:
             document_repo=self.document_repo
         )
         
+        # FIXED: ChatController now gets document_repo to fetch images by ID
         self.chat_controller = ChatController(
             chat_repo=self.chat_repo,
             indexer=self.indexer,
             llm_service=self.llm,
-            settings=self.settings
+            settings=self.settings,
+            document_repo=self.document_repo  # ADDED
         )
         
         logger.info("Dependency container initialized")
@@ -126,10 +121,7 @@ class Container:
 container = Container()
 
 
-# ===========================================
 # Dependency functions for FastAPI
-# ===========================================
-
 def get_container() -> Container:
     """Get the DI container."""
     return container

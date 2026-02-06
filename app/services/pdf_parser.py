@@ -1,10 +1,11 @@
 """
-PDF Parser service using IBM Docling for AI-based document understanding.
-Handles text extraction, table detection, and structure parsing.
+FULLY FIXED PDF Parser service using IBM Docling.
+CRITICAL FIX: Strips base64 images from exported markdown content.
 """
 from pathlib import Path
 from typing import List, Optional, Dict, Any
 import logging
+import re
 
 from app.schemas import TOCEntry, ParsedSection, ExtractedTable
 from app.config.settings import get_settings
@@ -12,10 +13,40 @@ from app.config.settings import get_settings
 logger = logging.getLogger(__name__)
 
 
+def strip_base64_images_from_markdown(markdown: str) -> str:
+    """
+    Remove base64 image data URIs from markdown content.
+    
+    CRITICAL: Docling's export_to_markdown() includes images as:
+        ![Image](data:image/png;base64,iVBORw0KGgoAAAA...)
+    
+    These can be MASSIVE (>100KB per image) and break LLM token limits.
+    
+    This function replaces them with simple placeholders.
+    """
+    # Pattern: matches markdown image with data URI (non-greedy)
+    pattern = r'!\[([^\]]*)\]\(data:image/[^;]+;base64,[^\)]+\)'
+    
+    def replacement(match):
+        alt_text = match.group(1)
+        if alt_text:
+            return f'[Image: {alt_text}]'
+        return '[Image]'
+    
+    cleaned = re.sub(pattern, replacement, markdown)
+    
+    # Also remove any stray data:image URIs
+    cleaned = re.sub(r'data:image/[^;]+;base64,[A-Za-z0-9+/=\s]+', '[Image removed]', cleaned)
+    
+    return cleaned
+
+
 class DoclingParser:
     """
     PDF parsing service using IBM Docling.
     Uses AI-based TableFormer model for accurate table detection.
+    
+    CRITICAL: All exported markdown is cleaned of base64 images.
     """
     
     def __init__(self):
@@ -37,9 +68,9 @@ class DoclingParser:
             # Configure pipeline for table and figure extraction
             pipeline_options = PdfPipelineOptions()
             pipeline_options.do_table_structure = True
-            pipeline_options.do_ocr = False  # Disable OCR for speed
-            pipeline_options.images_scale = 2.0  # Higher resolution for images
-            pipeline_options.generate_picture_images = True  # Enable picture extraction
+            pipeline_options.do_ocr = False
+            pipeline_options.images_scale = 2.0
+            pipeline_options.generate_picture_images = True
             
             self._converter = DocumentConverter(
                 format_options={
@@ -62,6 +93,8 @@ class DoclingParser:
         """
         Parse a PDF document and extract all content.
         
+        CRITICAL: Strips base64 images from all content.
+        
         Returns:
             Dict with 'sections', 'tables', 'toc', 'markdown'
         """
@@ -73,17 +106,24 @@ class DoclingParser:
         result = self._converter.convert(pdf_path)
         doc = result.document
         
-        # Extract TOC (document structure)
+        # Extract TOC
         toc = self._extract_toc(doc)
         
-        # Extract sections with content
+        # Extract sections with content (CLEANED)
         sections = self._extract_sections(doc, document_id, toc)
         
         # Extract tables
         tables = self._extract_tables(doc, document_id)
         
-        # Get markdown representation
-        markdown = doc.export_to_markdown()
+        # Get markdown representation (CLEANED)
+        markdown_raw = doc.export_to_markdown()
+        markdown = strip_base64_images_from_markdown(markdown_raw)
+        
+        # Log size reduction
+        size_before = len(markdown_raw)
+        size_after = len(markdown)
+        if size_before > size_after:
+            logger.info(f"Stripped base64 images: {size_before} -> {size_after} bytes ({100*(1-size_after/size_before):.1f}% reduction)")
         
         logger.info(f"Parsed: {len(sections)} sections, {len(tables)} tables")
         
@@ -102,13 +142,11 @@ class DoclingParser:
         try:
             from docling_core.types.doc import DocItemLabel
             
-            # Find all section/heading items
             current_page = 1
             
             for item, level in doc.iterate_items():
                 if hasattr(item, 'label'):
                     if item.label in [DocItemLabel.SECTION_HEADER, DocItemLabel.TITLE]:
-                        # Get page number from provenance
                         page = current_page
                         if hasattr(item, 'prov') and item.prov:
                             for prov in item.prov:
@@ -131,7 +169,7 @@ class DoclingParser:
                                 page_end=None
                             ))
             
-            # Calculate page_end for each entry
+            # Calculate page_end
             for i, entry in enumerate(toc_entries):
                 if i + 1 < len(toc_entries):
                     entry.page_end = toc_entries[i + 1].page_number - 1
@@ -142,7 +180,6 @@ class DoclingParser:
             logger.warning(f"Error extracting TOC: {e}")
         
         if not toc_entries:
-            # Fallback: create a single "Document" entry
             toc_entries.append(TOCEntry(
                 title="Document Content",
                 level=1,
@@ -159,7 +196,11 @@ class DoclingParser:
         document_id: str, 
         toc: List[TOCEntry]
     ) -> List[ParsedSection]:
-        """Extract text sections from Docling document."""
+        """
+        Extract text sections from Docling document.
+        
+        CRITICAL: Strips base64 images from ALL section content.
+        """
         sections = []
         
         # Initialize sections from TOC
@@ -175,9 +216,11 @@ class DoclingParser:
             ))
         
         if not sections:
-            # Fallback for no TOC
+            # Fallback
             try:
                 markdown = doc.export_to_markdown()
+                # CRITICAL: Clean markdown
+                markdown = strip_base64_images_from_markdown(markdown)
             except:
                 markdown = ""
                 
@@ -192,56 +235,49 @@ class DoclingParser:
             ))
             return sections
 
-        # Iterate through document items and assign to current section
+        # Iterate through document items
         current_section_idx = 0
         from docling_core.types.doc import DocItemLabel
         
-        # We'll use a heuristic: Content belongs to the current section until 
-        # we encounter a header that matches the NEXT section.
-        
         for item, level in doc.iterate_items():
-            # Check if this item is a header that starts a new section
+            # Check if header for new section
             is_header = hasattr(item, 'label') and item.label in [DocItemLabel.SECTION_HEADER, DocItemLabel.TITLE]
             
             if is_header and current_section_idx + 1 < len(sections):
-                # Check if this header matches the next section title
-                # We do a loose match or just rely on order if we assume TOC came from this same iteration
                 next_title = sections[current_section_idx + 1].title
                 
-                # Get item text
                 item_text = ""
                 if hasattr(item, 'text'):
                     item_text = item.text
                 elif hasattr(item, 'export_to_text'):
                     item_text = item.export_to_text()
                 
-                # If text matches (or close enough), advance section
                 if item_text.strip() == next_title.strip():
                     current_section_idx += 1
             
-            # Export item to markdown and append to current section
+            # Export item to markdown
             item_markdown = ""
             if hasattr(item, 'export_to_markdown'):
                 try:
                     item_markdown = item.export_to_markdown()
                 except TypeError:
-                    # Some items like PictureItem require the doc argument
                     try:
                         item_markdown = item.export_to_markdown(doc)
                     except Exception as e:
                         logger.warning(f"Failed to export item to markdown: {e}")
-                        # Fallback to text if available
                         if hasattr(item, 'text'):
                             item_markdown = item.text
             elif hasattr(item, 'text'):
                 item_markdown = item.text
             
             if item_markdown:
-                # Add newline spacing
+                # CRITICAL: Clean base64 images
+                item_markdown = strip_base64_images_from_markdown(item_markdown)
                 sections[current_section_idx].content += item_markdown + "\n\n"
         
-        # Update page_end for sections based on where content actually landed? 
-        # Or trust the TOC calculation. Let's trust TOC for metadata but content is now distributed.
+        # Final cleaning pass on all sections
+        for section in sections:
+            section.content = strip_base64_images_from_markdown(section.content)
         
         return sections
     
@@ -256,7 +292,6 @@ class DoclingParser:
             
             for item, level in doc.iterate_items():
                 if hasattr(item, 'label') and item.label == DocItemLabel.TABLE:
-                    # Get page number
                     page = 1
                     if hasattr(item, 'prov') and item.prov:
                         for prov in item.prov:
@@ -264,12 +299,13 @@ class DoclingParser:
                                 page = prov.page_no
                                 break
                     
-                    # Export table to markdown
                     markdown = ""
                     if hasattr(item, 'export_to_markdown'):
                         markdown = item.export_to_markdown()
                     
-                    # Try to get structured data
+                    # Tables shouldn't have images, but clean anyway
+                    markdown = strip_base64_images_from_markdown(markdown)
+                    
                     headers = []
                     rows = []
                     
@@ -284,7 +320,6 @@ class DoclingParser:
                                     for row in grid[1:]
                                 ]
                     
-                    # If we got markdown but no structured data, parse from markdown
                     if markdown and not headers:
                         headers, rows = self._parse_markdown_table(markdown)
                     

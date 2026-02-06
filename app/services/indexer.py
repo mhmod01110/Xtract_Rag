@@ -593,6 +593,14 @@ class LlamaIndexer:
             # Get embedding using text embed model
             embedding = self.embed_model.get_text_embedding(table_text)
             
+            # Get markdown content (handle both keys)
+            markdown = table.get("markdown_content") or table.get("markdown", "")
+            
+            # Calculate row count if missing
+            row_count = table.get("row_count", 0)
+            if row_count == 0 and "rows" in table:
+                row_count = len(table["rows"])
+            
             point = PointStruct(
                 id=abs(hash(table.get("table_id", str(len(points))))) % (2**63),
                 vector=embedding,
@@ -601,8 +609,8 @@ class LlamaIndexer:
                     "document_id": document_id,
                     "page_number": table.get("page_number", 0),
                     "headers": table.get("headers", []),
-                    "row_count": table.get("row_count", 0),
-                    "markdown": table.get("markdown", ""),
+                    "row_count": row_count,
+                    "markdown": markdown,
                     "section_title": table.get("section_title", ""),
                 }
             )
@@ -631,8 +639,9 @@ class LlamaIndexer:
             parts.append("Table headers: " + ", ".join(str(h) for h in headers))
         
         # Add markdown if available (most searchable)
-        if table.get("markdown"):
-            parts.append(table["markdown"])
+        markdown = table.get("markdown_content") or table.get("markdown")
+        if markdown:
+            parts.append(markdown)
         
         return "\n".join(parts)[:2000]  # Limit length
     
@@ -687,12 +696,15 @@ class LlamaIndexer:
         query_filter = Filter(must=filter_conditions) if filter_conditions else None
         
         try:
-            results = self.qdrant_client.search(
+            results = self.qdrant_client.query_points(
                 collection_name=image_collection,
-                query_vector=query_embedding,
+                query=query_embedding,
                 limit=top_k,
                 query_filter=query_filter
             )
+            
+            # Handle QueryResponse or list
+            points = results.points if hasattr(results, "points") else results
             
             return [
                 {
@@ -704,7 +716,7 @@ class LlamaIndexer:
                     "image_path": r.payload.get("image_path", ""),
                     "score": r.score
                 }
-                for r in results
+                for r in points
             ]
             
         except Exception as e:
@@ -812,6 +824,91 @@ class LlamaIndexer:
         except Exception as e:
             logger.error(f"Error deleting document images: {e}")
             return False
+    """
+    Additional methods to add to indexer.py for table search.
+    """
+
+    def search_tables_by_text(
+        self,
+        query_text: str,
+        top_k: int = 5,
+        document_ids: Optional[List[str]] = None,
+        category_ids: Optional[List[str]] = None
+    ) -> List[dict]:
+        """
+        Search for tables using text query.
+        
+        Args:
+            query_text: Search query
+            top_k: Number of results
+            document_ids: Optional filter by document IDs
+            category_ids: Optional filter by category IDs
+            
+        Returns:
+            List of table results with metadata
+        """
+        if not self._initialized:
+            self.initialize()
+        
+        if not self.qdrant_client:
+            return []
+        
+        from qdrant_client.models import Filter, FieldCondition, MatchAny
+        
+        table_collection = f"{self.settings.qdrant_collection}_tables"
+        
+        # Get query embedding
+        query_embedding = self.embed_model.get_text_embedding(query_text)
+        
+        # Build filter
+        filter_conditions = []
+        
+        if document_ids:
+            filter_conditions.append(
+                FieldCondition(
+                    key="document_id",
+                    match=MatchAny(any=document_ids)
+                )
+            )
+        
+        if category_ids:
+            filter_conditions.append(
+                FieldCondition(
+                    key="category_id",
+                    match=MatchAny(any=category_ids)
+                )
+            )
+        
+        query_filter = Filter(must=filter_conditions) if filter_conditions else None
+        
+        try:
+            results = self.qdrant_client.query_points(
+                collection_name=table_collection,
+                query=query_embedding,
+                limit=top_k,
+                query_filter=query_filter
+            )
+            
+            # Handle QueryResponse or list
+            points = results.points if hasattr(results, "points") else results
+            
+            return [
+                {
+                    "table_id": r.payload.get("table_id"),
+                    "document_id": r.payload.get("document_id"),
+                    "page_number": r.payload.get("page_number"),
+                    "section_title": r.payload.get("section_title"),
+                    "headers": r.payload.get("headers", []),
+                    "row_count": r.payload.get("row_count", 0),
+                    "markdown": r.payload.get("markdown", ""),
+                    "score": r.score
+                }
+                for r in points
+            ]
+            
+        except Exception as e:
+            logger.error(f"Error searching tables: {e}")
+            return []
 
 
 # Global indexer instance

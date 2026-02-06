@@ -1,27 +1,130 @@
 """
-Section-based chunking service with configurable overlap.
-Chunks documents based on TOC structure with 20% overlap between chunks.
+FIXED Chunker - Tables are COMPLETELY EXCLUDED from chunks.
+
+Key Changes:
+1. Removes table markdown from section content BEFORE chunking
+2. Replaces tables with lightweight placeholders
+3. Only stores table_ids as references, NOT content
+4. Guarantees no table data in chunks collection
 """
-from typing import List, Optional, Tuple
+from typing import List, Optional
 import logging
 import uuid
+import re
 
 from app.config.settings import get_settings
 from app.schemas import (
     Chunk, 
     ParsedSection, 
     ExtractedImage, 
-    ExtractedTable,
-    TOCEntry
+    ExtractedTable
 )
 
 logger = logging.getLogger(__name__)
 
 
+def strip_base64_images(text: str) -> str:
+    """Remove base64 image data URIs from text."""
+    pattern = r'!\[([^\]]*)\]\(data:image/[^;]+;base64,[^\)]+\)'
+    
+    def replacement(match):
+        alt_text = match.group(1)
+        return f'[Image: {alt_text}]' if alt_text else '[Image]'
+    
+    cleaned = re.sub(pattern, replacement, text)
+    cleaned = re.sub(r'data:image/[^;]+;base64,[A-Za-z0-9+/=\s]+', '[Image removed]', cleaned)
+    
+    return cleaned
+
+
+def remove_tables_from_content(
+    content: str, 
+    tables: List[ExtractedTable]
+) -> str:
+    """
+    Remove ALL table markdown from content.
+    Replace with lightweight placeholders.
+    
+    This ensures NO table data is stored in chunks.
+    """
+    cleaned_content = content
+    
+    for table in tables:
+        if not table.markdown_content:
+            continue
+        
+        # Try to find and replace the table markdown
+        if table.markdown_content in cleaned_content:
+            # Replace with placeholder
+            placeholder = (
+                f"\n[Table {table.table_id.split('_table_')[-1]}: "
+                f"See page {table.page_number}"
+            )
+            if table.section_title:
+                placeholder += f" in section '{table.section_title}'"
+            placeholder += f"]\n<!-- table_id: {table.table_id} -->\n"
+            
+            cleaned_content = cleaned_content.replace(
+                table.markdown_content,
+                placeholder
+            )
+            logger.debug(f"Removed table {table.table_id} from content")
+    
+    # Also remove any remaining table-like structures
+    # (in case markdown format is slightly different)
+    cleaned_content = remove_markdown_tables_regex(cleaned_content)
+    
+    return cleaned_content
+
+
+def remove_markdown_tables_regex(text: str) -> str:
+    """
+    Remove markdown tables using regex patterns.
+    Catches tables that might not match exactly.
+    """
+    # Pattern: lines with multiple pipes (markdown table)
+    # Example: | col1 | col2 | col3 |
+    lines = text.split('\n')
+    cleaned_lines = []
+    in_table = False
+    table_lines = []
+    
+    for line in lines:
+        # Check if this looks like a table line
+        pipe_count = line.count('|')
+        is_separator = '---' in line or '===' in line
+        
+        if pipe_count >= 2 or (is_separator and in_table):
+            # This is part of a table
+            in_table = True
+            table_lines.append(line)
+        else:
+            if in_table:
+                # End of table
+                if len(table_lines) >= 2:  # Valid table (at least header + separator)
+                    cleaned_lines.append("[Table removed - see tables collection]")
+                else:
+                    # Not a valid table, keep the lines
+                    cleaned_lines.extend(table_lines)
+                
+                table_lines = []
+                in_table = False
+            
+            cleaned_lines.append(line)
+    
+    # Handle case where text ends with a table
+    if in_table and len(table_lines) >= 2:
+        cleaned_lines.append("[Table removed - see tables collection]")
+    
+    return '\n'.join(cleaned_lines)
+
+
 class SectionChunker:
     """
-    Chunks documents by section with configurable overlap.
-    Maintains associations between chunks, images, and tables.
+    Chunks documents by section with NO tables in chunks.
+    
+    GUARANTEE: No table markdown is stored in chunks collection.
+    Tables are only referenced by table_id.
     """
     
     def __init__(self, overlap_percentage: Optional[float] = None):
@@ -37,17 +140,9 @@ class SectionChunker:
         category_id: str = ""
     ) -> List[Chunk]:
         """
-        Create chunks from parsed sections with overlap.
+        Create chunks from sections.
         
-        Args:
-            document_id: Document ID
-            sections: Parsed sections from PDF
-            images: All extracted images
-            tables: All extracted tables
-            category_id: Category ID for filtering
-            
-        Returns:
-            List of chunks with metadata and associations
+        CRITICAL: Tables are REMOVED from content before chunking.
         """
         chunks = []
         chunk_index = 0
@@ -64,10 +159,10 @@ class SectionChunker:
             chunks.extend(section_chunks)
             chunk_index += len(section_chunks)
         
-        # Apply overlap between consecutive chunks
+        # Apply overlap (which is also cleaned)
         chunks = self._apply_overlap(chunks)
         
-        logger.info(f"Created {len(chunks)} chunks from {len(sections)} sections")
+        logger.info(f"Created {len(chunks)} chunks (tables excluded)")
         return chunks
     
     def _chunk_section(
@@ -80,51 +175,73 @@ class SectionChunker:
         category_id: str = ""
     ) -> List[Chunk]:
         """
-        Chunk a single section, potentially splitting if too large.
+        Chunk a single section.
+        
+        Step 1: Strip base64 images
+        Step 2: Remove ALL tables
+        Step 3: Chunk the clean content
         """
-        content = section.content
-        section_title = section.title
-        
-        # Get images for this section's page range
-        section_images = [
-            img for img in images
-            if section.page_start <= img.page_number <= section.page_end
-        ]
-        
         # Get tables for this section
         section_tables = [
             tbl for tbl in tables
             if section.page_start <= tbl.page_number <= section.page_end
         ]
         
-        # Check if section needs to be split
+        # STEP 1: Clean base64 images
+        content = strip_base64_images(section.content)
+        
+        # STEP 2: Remove ALL table markdown
+        content = remove_tables_from_content(content, section_tables)
+        
+        # Additional safety: remove any remaining table-like structures
+        content = remove_markdown_tables_regex(content)
+        
+        # Log size reduction
+        original_size = len(section.content)
+        cleaned_size = len(content)
+        if original_size > cleaned_size:
+            reduction = 100 * (1 - cleaned_size / original_size)
+            logger.debug(
+                f"Section '{section.title}': {original_size} → {cleaned_size} chars "
+                f"({reduction:.1f}% reduction)"
+            )
+        
+        section_title = section.title
+        
+        # Get images for this section
+        section_images = [
+            img for img in images
+            if section.page_start <= img.page_number <= section.page_end
+        ]
+        
+        # Check if section fits in one chunk
         if len(content) <= self.settings.max_chunk_size:
-            # Section fits in one chunk
             chunk = Chunk(
                 chunk_id=f"{document_id}_chunk_{start_index}",
                 document_id=document_id,
                 category_id=category_id,
                 section_title=section_title,
-                content=content,
+                content=content,  # CLEAN content (no tables)
                 page_start=section.page_start,
                 page_end=section.page_end,
                 chunk_index=start_index,
                 image_ids=[img.image_id for img in section_images],
-                table_ids=[tbl.table_id for tbl in section_tables],
+                table_ids=self._extract_table_ids(content, section_tables),  # Use explicit extraction
                 metadata={
                     "section_level": section.level,
                     "has_tables": len(section_tables) > 0,
                     "has_images": len(section_images) > 0,
                     "table_count": len(section_tables),
                     "image_count": len(section_images),
+                    "tables_removed": True  # Flag to indicate tables were removed
                 }
             )
             return [chunk]
         else:
-            # Split section into multiple chunks
             return self._split_large_section(
                 document_id=document_id,
                 section=section,
+                content=content,  # Pass cleaned content
                 images=section_images,
                 tables=section_tables,
                 start_index=start_index,
@@ -135,41 +252,36 @@ class SectionChunker:
         self,
         document_id: str,
         section: ParsedSection,
+        content: str,  # Already cleaned
         images: List[ExtractedImage],
         tables: List[ExtractedTable],
         start_index: int,
         category_id: str = ""
     ) -> List[Chunk]:
         """
-        Split a large section into multiple chunks using recursive character splitting.
+        Split large section into chunks.
+        Content is already cleaned (no tables).
         """
-        content = section.content
         chunk_size = self.settings.max_chunk_size
         chunk_overlap = int(chunk_size * self.overlap_percentage)
         
-        # Recursive splitting logic
         text_chunks = self._recursive_split(content, chunk_size, chunk_overlap)
         
         chunks = []
         chunk_idx = start_index
         
         for i, chunk_text in enumerate(text_chunks):
-            # Calculate rough page mapping
-            # This is an approximation since we don't have per-character page mapping
+            # Calculate page range (approximate)
             total_len = len(content)
             if total_len == 0:
                 total_len = 1
-                
-            # Find start position of this chunk in original content
-            # Note: This is imperfect if there are duplicate text blocks, but sufficient for estimation
-            # A better way would be to track start_index in recursive split, but let's approximate for now
+            
             start_pos = content.find(chunk_text)
-            if start_pos == -1: 
-                start_pos = 0 # Fallback
+            if start_pos == -1:
+                start_pos = 0
                 
             end_pos = start_pos + len(chunk_text)
             
-            # Map position to page range
             total_pages = section.page_end - section.page_start + 1
             
             page_start_ratio = start_pos / total_len
@@ -182,35 +294,44 @@ class SectionChunker:
             chunk_page_start = max(section.page_start, min(chunk_page_start, section.page_end))
             chunk_page_end = max(section.page_start, min(chunk_page_end, section.page_end))
             
-            # Get associated images/tables for this page range
+            # Get images for this chunk's page range
             chunk_images = [
                 img for img in images
                 if chunk_page_start <= img.page_number <= chunk_page_end
             ]
             
-            chunk_tables = [
-                tbl for tbl in tables
-                if chunk_page_start <= tbl.page_number <= chunk_page_end
-            ]
+            # Get tables for this chunk's page range
+            # Note: tables are NOT in content, just referenced
+            # Get tables for this chunk (Explicit scan + fallback)
+            # Note: tables are NOT in content, just referenced
+            chunk_table_ids = self._extract_table_ids(chunk_text, tables)
+            
+            # Fallback: if no ID found but page matches, include it (safety net)
+            if not chunk_table_ids:
+                 chunk_table_ids = [
+                    tbl.table_id for tbl in tables
+                    if chunk_page_start <= tbl.page_number <= chunk_page_end
+                ]
             
             chunk = Chunk(
                 chunk_id=f"{document_id}_chunk_{chunk_idx}",
                 document_id=document_id,
                 category_id=category_id,
                 section_title=section.title,
-                content=chunk_text,
+                content=chunk_text,  # CLEAN (no tables)
                 page_start=chunk_page_start,
                 page_end=chunk_page_end,
                 chunk_index=chunk_idx,
                 image_ids=[img.image_id for img in chunk_images],
-                table_ids=[tbl.table_id for tbl in chunk_tables],
+                table_ids=chunk_table_ids,  # Reference ONLY
                 metadata={
                     "section_level": section.level,
                     "is_split": True,
                     "split_part": i + 1,
                     "total_parts": len(text_chunks),
-                    "has_tables": len(chunk_tables) > 0,
+                    "has_tables": len(chunk_table_ids) > 0,
                     "has_images": len(chunk_images) > 0,
+                    "tables_removed": True
                 }
             )
             chunks.append(chunk)
@@ -219,20 +340,14 @@ class SectionChunker:
         return chunks
 
     def _recursive_split(self, text: str, chunk_size: int, chunk_overlap: int) -> List[str]:
-        """
-        Recursively split text by separators.
-        Separators: \n\n (paragraph), \n (line), . (sentence), space, empty string.
-        """
+        """Recursively split text by separators."""
         separators = ["\n\n", "\n", ". ", " ", ""]
         return self._split_text(text, separators, chunk_size, chunk_overlap)
 
     def _split_text(self, text: str, separators: List[str], chunk_size: int, chunk_overlap: int) -> List[str]:
-        """
-        Helper for recursive splitting.
-        """
+        """Helper for recursive splitting."""
         final_chunks = []
         
-        # Get appropriate separator
         separator = separators[-1]
         new_separators = []
         
@@ -244,13 +359,11 @@ class SectionChunker:
                 separator = sep
                 new_separators = separators[i+1:]
                 break
-                
-        # Split text
+        
         splits = [text]
         if separator:
             splits = text.split(separator)
         
-        # Check if we need to merge splits
         good_splits = []
         current_doc = []
         current_length = 0
@@ -262,16 +375,13 @@ class SectionChunker:
                 
             if current_length + s_len > chunk_size:
                 if current_doc:
-                    # Join current doc and add to results
                     doc_text = (separator or "").join(current_doc)
                     if doc_text.strip():
                         good_splits.append(doc_text)
                     
-                    # Reset
                     current_doc = []
                     current_length = 0
                 
-                # If this single split is still too big, recurse
                 if s_len > chunk_size and new_separators:
                     sub_splits = self._split_text(s, new_separators, chunk_size, chunk_overlap)
                     good_splits.extend(sub_splits)
@@ -282,23 +392,17 @@ class SectionChunker:
                 current_doc.append(s)
                 current_length += s_len
         
-        # Add remaining
         if current_doc:
             doc_text = (separator or "").join(current_doc)
             if doc_text.strip():
                 good_splits.append(doc_text)
                 
-        # Apply overlap to consecutive splits if needed logic dictates it
-        # For simplicity here, we return the splits. 
-        # Ideally, we would merge small splits to reach chunk_size with overlap.
-        # But this basic recursive structure is cleaner than the previous iterative one.
-        
         return good_splits
     
     def _apply_overlap(self, chunks: List[Chunk]) -> List[Chunk]:
         """
-        Apply overlap between consecutive chunks.
-        Stores overlapping text in overlap_start and overlap_end fields.
+        Apply overlap between chunks.
+        Overlap content is also cleaned (no tables).
         """
         if not chunks or len(chunks) < 2:
             return chunks
@@ -308,93 +412,75 @@ class SectionChunker:
             content_len = len(chunk.content)
             overlap_chars = int(content_len * self.overlap_percentage)
             
-            # Overlap with previous chunk (start of current chunk)
             if i > 0:
                 prev_chunk = chunks[i - 1]
                 prev_content = prev_chunk.content
-                # Get the end of previous chunk as overlap_start
                 overlap_start_text = prev_content[-overlap_chars:] if len(prev_content) > overlap_chars else prev_content
+                
+                # Clean overlap (should already be clean, but double-check)
+                overlap_start_text = strip_base64_images(overlap_start_text)
                 chunk.overlap_start = overlap_start_text.strip()
             
-            # Overlap with next chunk (end of current chunk)
             if i < len(chunks) - 1:
-                # Get the end of current chunk as overlap_end
                 overlap_end_text = chunk.content[-overlap_chars:] if content_len > overlap_chars else chunk.content
+                
+                # Clean overlap
+                overlap_end_text = strip_base64_images(overlap_end_text)
                 chunk.overlap_end = overlap_end_text.strip()
         
-        logger.info(f"Applied {self.overlap_percentage*100}% overlap to {len(chunks)} chunks")
+        logger.info(f"Applied {self.overlap_percentage*100}% overlap (cleaned)")
         return chunks
     
-    def chunk_by_token_count(
-        self,
-        document_id: str,
-        content: str,
-        section_title: str,
-        page_start: int,
-        page_end: int,
-        max_tokens: int = 500,
-        start_index: int = 0
-    ) -> List[Chunk]:
+    def _extract_table_ids(self, content: str, tables: List[ExtractedTable]) -> List[str]:
         """
-        Alternative chunking method based on approximate token count.
-        Useful for LLM context length management.
+        Extract table IDs from content markers.
+        Format: <!-- table_id: {table_id} -->
         """
-        # Rough approximation: 1 token ≈ 4 characters
-        char_limit = max_tokens * 4
+        found_ids = []
         
-        chunks = []
-        current_pos = 0
-        chunk_idx = start_index
+        # Method 1: Regex scan for markers
+        matches = re.findall(r'<!-- table_id: ([^ ]+) -->', content)
+        if matches:
+            found_ids.extend(matches)
         
-        while current_pos < len(content):
-            end_pos = min(current_pos + char_limit, len(content))
-            
-            if end_pos < len(content):
-                split_pos = self._find_split_point(content, current_pos, end_pos)
-            else:
-                split_pos = end_pos
-            
-            chunk_content = content[current_pos:split_pos].strip()
-            
-            if chunk_content:
-                chunk = Chunk(
-                    chunk_id=f"{document_id}_chunk_{chunk_idx}",
-                    document_id=document_id,
-                    section_title=section_title,
-                    content=chunk_content,
-                    page_start=page_start,
-                    page_end=page_end,
-                    chunk_index=chunk_idx,
-                    metadata={"chunking_method": "token_count"}
-                )
-                chunks.append(chunk)
-                chunk_idx += 1
-            
-            current_pos = split_pos
+        # Method 2: Check known IDs (fallback if regex fails)
+        for tbl in tables:
+            if tbl.table_id not in found_ids:
+                # Check for marker manually
+                marker = f"<!-- table_id: {tbl.table_id} -->"
+                if marker in content:
+                    found_ids.append(tbl.table_id)
         
-        return self._apply_overlap(chunks)
-    
-    def get_chunk_with_context(
-        self,
-        chunks: List[Chunk],
-        chunk_index: int
-    ) -> str:
+        return list(set(found_ids))  # Deduplicate
+
+    def verify_no_tables_in_chunks(self, chunks: List[Chunk]) -> bool:
         """
-        Get chunk content with overlap context included.
-        Useful for retrieval-augmented generation.
+        Verification function: Check that NO chunks contain table markdown.
+        
+        Returns True if all chunks are clean (no tables).
         """
-        if chunk_index < 0 or chunk_index >= len(chunks):
-            return ""
+        for chunk in chunks:
+            # Check for table indicators
+            if '|' in chunk.content and '---' in chunk.content:
+                # Might be a table
+                lines = chunk.content.split('\n')
+                pipe_lines = [line for line in lines if line.count('|') >= 2]
+                
+                if len(pipe_lines) >= 2:
+                    logger.error(
+                        f"VERIFICATION FAILED: Chunk {chunk.chunk_id} contains table markdown!"
+                    )
+                    logger.error(f"First 200 chars: {chunk.content[:200]}")
+                    return False
+            
+            # Check overlaps too
+            if chunk.overlap_start and '|' in chunk.overlap_start:
+                if chunk.overlap_start.count('|') >= 4:
+                    logger.warning(f"Table-like content in overlap_start of {chunk.chunk_id}")
+            
+            if chunk.overlap_end and '|' in chunk.overlap_end:
+                if chunk.overlap_end.count('|') >= 4:
+                    logger.warning(f"Table-like content in overlap_end of {chunk.chunk_id}")
         
-        chunk = chunks[chunk_index]
-        parts = []
-        
-        if chunk.overlap_start:
-            parts.append(f"[Context from previous section:]\n{chunk.overlap_start}\n\n")
-        
-        parts.append(chunk.content)
-        
-        if chunk.overlap_end:
-            parts.append(f"\n\n[Continues in next section:]\n{chunk.overlap_end}")
-        
-        return "".join(parts)
+        logger.info(f"✅ Verification passed: {len(chunks)} chunks contain NO tables")
+        return True
